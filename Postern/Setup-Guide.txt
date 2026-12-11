@@ -1,0 +1,297 @@
+﻿# Setting Up the OpenVPN Server and the Gateway ("Drop Box") Device
+
+This guide will be split into two parts: Part A will be instructions for the VPS as the OpenVPN server and certificate authority and Part B sets up a gateway device (Raspberry Pi, Mini PC, Ect) that pipes out to it and exposes whatever network it's dropped on.
+
+This guide is intended for Debian linux it assumes all devices being used are running a variation of Debian. Other linux distros can be used although commands may vary slightly.
+
+Oh and also for legal purposes because im posting this to Github don’t use this device on Networks you don’t own or have permission to use. Im not responsible if you use it in an illegal manner. Funny I got to be the responisble one.
+
+Every command says which machine to run it on: **[VPS]** or **[GATEWAY]**.
+
+## Addresses used in this guide
+
+
+| VPN subnet | `10.8.0.0/24`, server is `10.8.0.1` |
+| This device's cert name | `Gateway` |
+| This device's VPN address | `10.8.0.2` (assigned automatically, remembered after first connect) |
+| This device's virtual subnet | `10.100.1.0/24` |
+| Port | UDP 1194 |
+
+These values can be altered however for this guide we will be using these values as placeholders
+
+If you add a second Gateway later, give it a different cert name and the next virtual subnet (`10.100.2.0/24`), and repeat Part B.
+
+---
+
+Part A: the OpenVPN server [VPS]
+
+Run everything as root.
+
+1. Free port 1194
+
+This is just a quick check to make sure nothing is running on port 1194
+
+=============================================================
+systemctl disable --now openvpnas
+ss -ulnp | grep 1194
+=============================================================
+
+Some VPS images ship with OpenVPN Access Server preinstalled, already using 1194. Skip this on a clean Debian image. The `ss` command should print nothing.
+
+2. Install the software and build the certificate authority
+
+=============================================================
+apt update && apt install -y openvpn easy-rsa
+make-cadir ~/pki && cd ~/pki
+./easyrsa init-pki
+./easyrsa --batch build-ca nopass
+./easyrsa --batch build-server-full server nopass
+./easyrsa --batch build-client-full Gateway nopass
+openvpn --genkey secret ta.key
+=============================================================
+
+Why:
+
+- `build-ca` creates your own certificate authority. It will sign every certificate below, so every device trusts the same signer.
+- `build-server-full server` creates the server's own key and certificate.
+- `build-client-full Gateway` creates the first drop box's key and certificate. **The name given here becomes that device's identity everywhere else** (the `ccd` filename later must match it exactly).
+- `ta.key` is a secret shared by the server and every device. It hides the server from port scanners that don't hold it.
+
+Check:
+`ls ~/pki/pki/issued` shows `server.crt` and `Gateway.crt`. `ls ~/pki/pki/private` shows `ca.key`, `server.key`, `pi.key`.
+
+
+3. Place the server's files
+
+=============================================================
+cp pki/ca.crt pki/issued/server.crt pki/private/server.key ta.key /etc/openvpn/server/
+chmod 600 /etc/openvpn/server/server.key
+mkdir -p /etc/openvpn/server/ccd
+touch /etc/openvpn/server/ipp.txt
+chown nobody:nogroup /etc/openvpn/server/ipp.txt
+=============================================================
+
+Why:
+
+OpenVPN reads its files from “/etc/openvpn/server/”. The server drops to the unprivileged user after starting, so it needs write access to `ipp.txt` or else it breaks
+
+4. Write “/etc/openvpn/server/server.conf”
+
+=============================================================
+port 1194
+proto udp
+dev tun
+ca ca.crt
+cert server.crt
+key server.key
+dh none
+tls-crypt ta.key
+topology subnet
+server 10.8.0.0 255.255.255.0
+client-to-client
+client-config-dir ccd
+ifconfig-pool-persist ipp.txt 10
+route 10.100.1.0 255.255.255.0
+keepalive 10 60
+explicit-exit-notify 1
+data-ciphers AES-256-GCM:CHACHA20-POLY1305
+user nobody
+group nogroup
+persist-key
+persist-tun
+management 127.0.0.1 7505
+verb 3
+=============================================================
+
+Feel free to copy and paste this and replace and values you may need
+
+Why each line matters:
+
+- server 10.8.0.0 : the VPN's own network. The server is `10.8.0.1`.
+- client-to-client: lets connected devices reach each other.
+- client-config-dir ccd: applies a per-device settings file from the `ccd` folder.
+- ifconfig-pool-persist: a device gets the same VPN address every time it reconnects.
+- route 10.100.1.0 : tells the VPS that this drop box's virtual subnet is reached through the VPN
+(Add one route line per gateway)
+- explicit-exit-notify 1: devices reconnect in seconds after a server restart instead of waiting about a minute.
+- management 127.0.0.1 7505: a local-only port that reports who's currently connected. It's only reachable from the VPS itself.
+
+5. Register the drop box's virtual subnet
+
+=============================================================
+echo "iroute 10.100.1.0 255.255.255.0" > /etc/openvpn/server/ccd/pi
+=============================================================
+
+ 
+
+6. Firewall and forwarding
+
+=============================================================
+ufw allow 1194/udp
+ufw route allow in on tun0 out on tun0
+echo "net.ipv4.ip_forward=1" > /etc/sysctl.d/99-vpn.conf && sysctl --system
+=============================================================
+
+ufw blocks incoming connections and forwarded traffic by default. This command opens the port were using for OpenVPN and allows those connections to pass without being blocked
+
+7. Start the server
+
+=============================================================
+systemctl enable --now openvpn-server@server
+systemctl status openvpn-server@server --no-pager
+ip a show tun0
+=============================================================
+
+You should get back “status says `active (running)” and “tun0` has `10.8.0.1`”.
+
+8. Build the Gateway config file
+
+Replace `YOUR_VPS_IP`:
+
+=============================================================
+cd ~/pki
+cat > pi.conf <<'EOF'
+client
+dev tun
+proto udp
+remote YOUR_VPS_IP 1194
+resolv-retry infinite
+nobind
+remote-cert-tls server
+keepalive 10 60
+data-ciphers AES-256-GCM:CHACHA20-POLY1305
+verb 3
+EOF
+{
+echo "<ca>";         cat pki/ca.crt;    
+                                              echo "</ca>"
+echo "<cert>";       sed -n '/BEGIN CERTIFICATE/,/END CERTIFICATE/p' pki/issued/pi.crt; echo "</cert>"
+echo "<key>";        cat pki/private/pi.key;                                          echo "</key>"
+echo "<tls-crypt>";  cat ta.key;                                                      echo "</tls-crypt>"
+} >> pi.conf
+grep -c BEGIN pi.conf
+=============================================================
+
+This should bundle all the settings plus all four security files into one self-contained file. From there move this file onto the device your using for the Gateway.
+
+
+
+---
+
+Part B: The Gateway device 
+
+1. Install the VPN config and run it as a service
+
+=============================================================
+scp root@YOUR_VPS_IP:~/pki/pi.conf ~/pi.conf
+sudo apt update && sudo apt install -y openvpn
+sudo cp ~/pi.conf /etc/openvpn/client/pi.conf
+sudo chmod 600 /etc/openvpn/client/pi.conf
+sudo systemctl enable --now openvpn-client@pi
+=============================================================
+
+Running it as a systemd service means the tunnel comes up at every boot and reconnects after network drops
+
+Check:
+
+=============================================================
+systemctl status openvpn-client@pi --no-pager
+ip a show tun0
+=============================================================
+
+You want “active (running)” and a `tun0` address in ‘10.8.0.x`.
+
+2. Install the gateway script
+
+This is what makes the device a "drop box": it detects whatever network it's plugged into and sets up translation, so it works at any site with no editing.
+
+=============================================================
+sudo tee /usr/local/sbin/vpn-gateway.sh >/dev/null <<'EOF'
+=============================================================
+#!/bin/sh
+VPN_NET=10.8.0.0/24
+VIRT_NET=10.100.1.0/24
+
+for i in $(seq 1 60); do
+  IF=$(ip route show default | awk '{print $5; exit}')
+  [ -n "$IF" ] && break
+  sleep 1
+done
+[ -n "$IF" ] || { echo "no default route"; exit 1; }
+
+LAN=$(ip -4 -o addr show dev "$IF" | awk '{print $4; exit}' | cut -d. -f1-3).0/24
+
+sysctl -w net.ipv4.ip_forward=1 >/dev/null
+
+iptables -t nat -C PREROUTING -i tun0 -d $VIRT_NET -j NETMAP --to $LAN 2>/dev/null || \
+  iptables -t nat -A PREROUTING -i tun0 -d $VIRT_NET -j NETMAP --to $LAN
+iptables -t nat -C POSTROUTING -s $VPN_NET -o "$IF" -j MASQUERADE 2>/dev/null || \
+  iptables -t nat -A POSTROUTING -s $VPN_NET -o "$IF" -j MASQUERADE
+
+echo "gateway ready: $VIRT_NET -> $LAN via $IF"
+EOF
+=============================================================
+sudo chmod 755 /usr/local/sbin/vpn-gateway.sh
+=============================================================
+
+`VIRT_NET` is the only value here specific to this Gateway. A second one would use `10.100.2.0/24`. so if you add another one make sure you change it
+
+3. Run the script at every boot
+
+=============================================================
+sudo tee /etc/systemd/system/vpn-gateway.service >/dev/null <<'EOF'
+=============================================================
+
+[Unit]
+Description=VPN gateway NAT and subnet mapping
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/vpn-gateway.sh
+
+[Install]
+WantedBy=multi-user.target
+EOF
+=============================================================
+sudo systemctl daemon-reload
+sudo systemctl enable --now vpn-gateway.service
+=============================================================
+
+Make sure to check it
+=============================================================
+systemctl status vpn-gateway.service --no-pager
+sudo iptables -t nat -S | grep -E "NETMAP|MASQUERADE"
+=============================================================
+
+You want `gateway ready: 10.100.1.0/24 -> <real LAN> via <interface>` and both a `NETMAP` and a `MASQUERADE` line.
+
+4. reboot it
+
+=============================================================
+sudo reboot
+=============================================================
+(Or just turn it off and on again but we like to be complicated here)
+
+Wait a minute or two.
+=============================================================
+sudo ip route replace 10.100.1.0/24 via 10.8.0.1
+ping -c 5 10.100.1.1
+=============================================================
+
+If that works with nothing done on the Gateway after the reboot, both parts are done and it will behave the same way at any site you drop it on.
+
+Hopefully now all is setup and everything works properly and as intended
+
+and if not...
+
+...crud
+
+--
+
+
+
+
+
